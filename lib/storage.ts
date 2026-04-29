@@ -96,6 +96,8 @@ export function mergeProgress(
 }
 
 let pushTimer: number | null = null;
+/** Until this timestamp, pulls are ignored — used to prevent races during reset. */
+let pullsBlockedUntil = 0;
 let lastSyncStatus: "idle" | "syncing" | "ok" | "offline" | "local-only" =
   "idle";
 
@@ -116,8 +118,16 @@ function pushToServerDebounced(data: ProgressData) {
   if (typeof window === "undefined") return;
   if (pushTimer) window.clearTimeout(pushTimer);
   pushTimer = window.setTimeout(() => {
+    pushTimer = null;
     pushToServer(data);
   }, 500) as unknown as number;
+}
+
+function cancelPendingPush() {
+  if (pushTimer && typeof window !== "undefined") {
+    window.clearTimeout(pushTimer);
+    pushTimer = null;
+  }
 }
 
 async function pushToServer(data: ProgressData) {
@@ -145,22 +155,29 @@ async function pushToServer(data: ProgressData) {
 
 /** Pull from server, merge into local, persist merged. Returns merged data. */
 export async function pullFromServer(): Promise<ProgressData> {
+  // If a reset just happened, skip — the local empty state is the truth.
+  if (Date.now() < pullsBlockedUntil) return loadProgress();
   const local = loadProgress();
   try {
     setSyncStatus("syncing");
     const res = await fetch("/api/progress", { cache: "no-store" });
+    // Re-check after the network round-trip — a reset may have happened
+    // while the request was in flight.
+    if (Date.now() < pullsBlockedUntil) return loadProgress();
     if (!res.ok) {
       setSyncStatus("offline");
       return local;
     }
     const json = await res.json();
+    if (Date.now() < pullsBlockedUntil) return loadProgress();
     if (json?.configured === false) {
       setSyncStatus("local-only");
       return local;
     }
     const remote: ProgressData | null = json?.data ?? null;
-    const merged = mergeProgress(local, remote);
-    // Save merged locally + push merged back to server (only if different)
+    // Re-load local in case it was cleared during the fetch.
+    const localNow = loadProgress();
+    const merged = mergeProgress(localNow, remote);
     if (typeof window !== "undefined") {
       window.localStorage.setItem(KEY, JSON.stringify(merged));
       window.dispatchEvent(new CustomEvent("carmelica:progress"));
@@ -203,10 +220,38 @@ export function unmarkLessonComplete(lessonId: string) {
   saveProgress(p);
 }
 
-export function resetProgress() {
+/**
+ * Wipe all progress locally AND on the server. Returns when the server PUT
+ * has completed so the caller can safely await it.
+ *
+ * Why this is async + blocks pulls for a few seconds:
+ *   localStorage clear is instant, but the periodic / focus / visibility
+ *   pulls would otherwise re-merge the server's old data back into local
+ *   before our PUT lands, undoing the deletion.
+ */
+export async function resetProgress() {
   if (typeof window === "undefined") return;
-  window.localStorage.removeItem(KEY);
+  const empty: ProgressData = {
+    lessonsCompleted: [],
+    attempts: [],
+    studyStartedAt: null,
+    totalStudyMs: 0,
+  };
+  // Block any pulls (including ones currently mid-flight) for a few seconds.
+  pullsBlockedUntil = Date.now() + 4000;
+  // Drop any pending debounced push that would write the OLD data.
+  cancelPendingPush();
+  // Clear local + notify subscribers immediately so the UI updates.
+  window.localStorage.setItem(KEY, JSON.stringify(empty));
   window.dispatchEvent(new CustomEvent("carmelica:progress"));
+  // Force the empty state onto the server — bypassing the debouncer.
+  try {
+    await pushToServer(empty);
+  } finally {
+    // Keep the pull-block alive a bit longer so any in-flight pull from
+    // before the reset has time to abort gracefully.
+    pullsBlockedUntil = Date.now() + 1500;
+  }
 }
 
 /** Best score per testId. */

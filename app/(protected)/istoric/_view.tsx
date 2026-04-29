@@ -23,6 +23,7 @@ import { toast } from "sonner";
 export function HistoryView() {
   const progress = useProgress();
   const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   const sorted = [...progress.attempts].sort(
     (a, b) => b.finishedAt - a.finishedAt
@@ -154,19 +155,31 @@ export function HistoryView() {
             </DialogDescription>
           </DialogHeader>
           <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:justify-end">
-            <Button variant="outline" onClick={() => setConfirmReset(false)}>
+            <Button
+              variant="outline"
+              onClick={() => setConfirmReset(false)}
+              disabled={resetting}
+            >
               {ui.cancel}
             </Button>
             <Button
               variant="danger"
-              onClick={() => {
-                resetProgress();
-                setConfirmReset(false);
-                toast("Am șters istoricul. Hai s-o luăm de la capăt 💗");
+              disabled={resetting}
+              onClick={async () => {
+                setResetting(true);
+                try {
+                  await resetProgress();
+                  toast("Am șters istoricul.");
+                } catch {
+                  toast.error("Nu am putut șterge complet — încearcă din nou.");
+                } finally {
+                  setResetting(false);
+                  setConfirmReset(false);
+                }
               }}
             >
               <Trash2 className="h-4 w-4" />
-              Da, șterge tot
+              {resetting ? "Se șterge..." : "Da, șterge tot"}
             </Button>
           </div>
         </DialogContent>
